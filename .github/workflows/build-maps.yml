@@ -1,85 +1,74 @@
 name: Build state map files
 
-# Cuts one PMTiles file per US state out of the public Protomaps basemap,
-# and attaches them to a GitHub Release so the FreqPost app can download
-# them. Starts with Wisconsin and Illinois; more states are added to the
-# `states:` list below as they're needed.
+# Cuts one PMTiles file for each state in states.txt out of the public Protomaps basemap, and
+# attaches them to a release, from where the FreqPost app downloads them.
 #
-# Source data: Protomaps OpenStreetMap basemap (v4), © OpenStreetMap
-# contributors, ODbL license. See https://openstreetmap.org/copyright
-# Nothing from the FreqPost app's own code lives in this repo.
+# Source data: Protomaps OpenStreetMap basemap (v4), © OpenStreetMap contributors, ODbL license.
+# See https://openstreetmap.org/copyright
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      live:
+        description: Offer the new maps in the app right away. Otherwise the release is a trial that the app doesn't see
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # to create the release
+
+concurrency: maps
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: maps-${{ github.run_number }}
+      SRC: https://data.source.coop/protomaps/openstreetmap/v4.pmtiles
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: stable
+          cache: false
+      - run: go install github.com/protomaps/go-pmtiles@latest
 
-      - name: Install pmtiles CLI
+      - name: Create a trial release
         run: |
-          go install github.com/protomaps/go-pmtiles@latest
-          # The module installs as `go-pmtiles`, not `pmtiles` - rename it so later steps
-          # can just call `pmtiles`.
-          ln -sf "$(go env GOPATH)/bin/go-pmtiles" "$(go env GOPATH)/bin/pmtiles"
+          cat > notes.md <<'END'
+          One map file for each US state, cut from the Protomaps OpenStreetMap basemap (v4).
+          © OpenStreetMap contributors, ODbL license. See https://openstreetmap.org/copyright
 
-      - name: Extract state regions
+          manifest.json lists each file's name, size, box and build time.
+          END
+          gh release create "$TAG" --prerelease --target "$GITHUB_SHA" --title "Map build ${{ github.run_number }}" --notes-file notes.md
+
+      - name: Cut and upload the states
         run: |
-          set -eu
-          export PATH="$PATH:$(go env GOPATH)/bin"
-          mkdir -p out
-          SRC="https://data.source.coop/protomaps/openstreetmap/v4.pmtiles"
+          set -euo pipefail
+          tool="$(go env GOPATH)/bin/go-pmtiles"
+          again() { for i in 1 2 3; do "$@" && return; echo "Try $i failed"; sleep 20; done; return 1; }
+          : > entries
+          while read -r name minlon minlat maxlon maxlat; do
+            file="$name.pmtiles"
+            echo "::group::$name"
+            again "$tool" extract "$SRC" "$file" --bbox="$minlon,$minlat,$maxlon,$maxlat" --maxzoom=14 --download-threads=8
+            "$tool" verify "$file"
+            jq -nc --arg name "$name" --arg file "$file" --argjson bytes "$(stat -c%s "$file")" \
+              --arg sha256 "$(sha256sum "$file" | cut -d' ' -f1)" --arg builtAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              --argjson box "[$minlon,$minlat,$maxlon,$maxlat]" \
+              '{name:$name, file:$file, bytes:$bytes, box:$box, sha256:$sha256, builtAt:$builtAt,
+                source:"Protomaps OpenStreetMap basemap v4", license:"ODbL, (c) OpenStreetMap contributors"}' >> entries
+            again gh release upload "$TAG" "$file" --clobber
+            rm "$file" # they don't all fit on the disk
+            echo "::endgroup::"
+          done < <(grep -v '^#' states.txt)
+          jq -s . entries > manifest.json
+          [ "$(jq length manifest.json)" = "$(grep -vc '^#' states.txt)" ]
+          again gh release upload "$TAG" manifest.json --clobber
 
-          # name, minlon, minlat, maxlon, maxlat
-          STATES="
-          wisconsin:-92.9:42.4:-86.2:47.4
-          illinois:-91.6:36.9:-87.0:42.6
-          "
-
-          echo "[" > out/manifest.json
-          first=1
-          for row in $STATES; do
-            name=$(echo "$row" | cut -d: -f1)
-            minlon=$(echo "$row" | cut -d: -f2)
-            minlat=$(echo "$row" | cut -d: -f3)
-            maxlon=$(echo "$row" | cut -d: -f4)
-            maxlat=$(echo "$row" | cut -d: -f5)
-            out="out/${name}.pmtiles"
-            echo "Extracting $name ($minlon,$minlat,$maxlon,$maxlat)"
-            pmtiles extract "$SRC" "$out" \
-              --bbox="$minlon,$minlat,$maxlon,$maxlat" \
-              --maxzoom=14 \
-              --download-threads=8
-            size=$(stat -c%s "$out")
-            if [ "$first" = "1" ]; then first=0; else echo "," >> out/manifest.json; fi
-            cat >> out/manifest.json <<EOF
-            {"name": "$name", "file": "${name}.pmtiles", "bytes": $size, "builtAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "source": "Protomaps OpenStreetMap basemap v4", "license": "ODbL, (c) OpenStreetMap contributors"}
-          EOF
-          done
-          echo "]" >> out/manifest.json
-          cat out/manifest.json
-          ls -la out/
-
-      - name: Create release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: maps-${{ github.run_number }}
-          name: Map build ${{ github.run_number }}
-          body: |
-            State PMTiles extracts, cut from the Protomaps OpenStreetMap
-            basemap (v4). © OpenStreetMap contributors, ODbL license.
-            See https://openstreetmap.org/copyright
-
-            See manifest.json in this release's assets for file names,
-            sizes and build time.
-          files: |
-            out/*.pmtiles
-            out/manifest.json
+      - name: Offer them in the app
+        if: inputs.live
+        run: gh release edit "$TAG" --prerelease=false --latest
