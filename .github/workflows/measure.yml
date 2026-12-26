@@ -1,0 +1,35 @@
+name: Measure state map files
+
+# Works out how large each state's file gets, without making any. Nothing is published.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - run: go install github.com/protomaps/go-pmtiles@latest
+      - name: Measure
+        run: |
+          set -u
+          SRC="https://data.source.coop/protomaps/openstreetmap/v4.pmtiles"
+          tool="$(go env GOPATH)/bin/go-pmtiles"
+          measure() {
+            out=$("$tool" extract "$3" "$1.pmtiles" --bbox="$2" --maxzoom=14 --dry-run 2>&1) || out="FAILED $out"
+            echo "$1: $(echo "$out" | tail -n 2 | tr '\n' ' ')"
+          }
+          export -f measure; export tool SRC
+          grep -v '^#' states.txt | while read -r name a b c d; do echo "$name $a,$b,$c,$d"; done \
+            | xargs -P 4 -L 1 bash -c 'measure "$0" "$1" "$SRC"' | sort | tee sizes.txt
+          # Notices can be read without downloading the log.
+          split -l 9 sizes.txt part-
+          for f in part-*; do echo "::notice title=Sizes::$(sed ':a;N;$!ba;s/\n/%0A/g' "$f")"; done
